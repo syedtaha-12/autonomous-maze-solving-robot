@@ -17,3 +17,6 @@ tests/*.exe
 
 # Windows folder settings
 desktop.ini
+
+# Course handouts
+*.pdf
