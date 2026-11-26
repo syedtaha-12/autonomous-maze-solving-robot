@@ -20,7 +20,16 @@ This is my embedded C firmware for a Freescale/NXP HCS12 (MC9S12C32) robot that 
 ## Repo layout
 
 ```
-Sources/            C source (main.c is the firmware entry point + state machine)
+Sources/
+  main.c            startup + main loop
+  robot.c/.h        state machine, bumpers, junction events, LCD status
+  nav.c/.h          maze-solving logic (no hardware - testable on a PC)
+  guider.c/.h       A/D converter and the five line sensors
+  motors.c/.h       motor direction and on/off
+  lcd.c/.h          20x2 LCD, number-to-text helpers
+  timing.c/.h       delays, timer-overflow interrupt
+tests/              PC maze simulator for nav.c (run_tests.ps1)
+LEARNING.md         guided tour of the code, in reading order
 prm/                Linker parameter file (memory map)
 cmd/                Simulator command scripts
 *.ini / *.hwl        CodeWarrior/simulator target configuration
@@ -31,7 +40,13 @@ I've gitignored `bin/` (build output) and the CodeWarrior `_Data` cache folder â
 
 ## Building
 
-Open `autonomous_maze_solving_robot.mcp` in CodeWarrior for HC(S)12, select a build target (simulator or full-chip/hardware), and build. See `Sources/main.c` for my detailed header comment on the firmware's design and the hardware caveats I still need to retune on the physical robot.
+Open `autonomous_maze_solving_robot.mcp` in CodeWarrior for HC(S)12, select a build target (simulator or full-chip/hardware), and build. The first time after the split into modules, add the new `.c` files to the project's **Sources** group (see the end of `LEARNING.md`).
+
+To test the maze logic on a PC (needs gcc):
+
+```powershell
+.\tests\run_tests.ps1
+```
 
 ## About
 

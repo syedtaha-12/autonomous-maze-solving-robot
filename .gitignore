@@ -11,3 +11,6 @@ autonomous_maze_solving_robot_Data/
 
 # Local tooling state
 .claude/
+
+# PC test build
+tests/*.exe
