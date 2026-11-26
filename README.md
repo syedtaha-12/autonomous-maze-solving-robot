@@ -5,10 +5,11 @@ This is my embedded C firmware for a Freescale/NXP HCS12 (MC9S12C32) robot that 
 ## What it does
 
 - **Line following** — reads five analog guider sensors (line, bow, port, mid, starboard) each control loop and steers to stay centered on the track.
-- **Junction detection & exploration** — on reaching a branch, records which direction it chose at that intersection.
-- **Dead-end recovery** — a front-bumper hit backs the robot up, marks the last choice as failed, and retries the other option at that junction. If both options at a junction fail, the robot stops (per my spec, this shouldn't happen in a valid maze).
-- **Path retracing** — a rear-bumper signal marks the destination; the robot then turns around and drives back through every recorded junction in reverse, mirroring each turn, to retrace the shortest known path to the start.
-- **Live status on the LCD** — battery voltage and current state name, updated every control loop.
+- **Junction detection & exploration** — side sensors trigger once per junction (edge-triggered). Corners (one way on) are just followed; junctions (two or more exits) are recorded with the exits seen, the exits tried, and the one taken (left, then straight, then right).
+- **Dead-end recovery** — a front-bumper hit U-turns the robot back to the last junction, where it takes the next untried exit. A junction whose exits all dead-end is dropped and the robot keeps backing out to the one before it (depth-first search, so nested dead ends work too).
+- **Path retracing** — a rear-bumper signal marks the destination; the robot turns around and, at each junction still on record (newest first), takes the exit back toward where it originally came from. Dead-end branches are no longer on record by then, so it drives the solved path home.
+- **Live status on the LCD** — battery voltage, compass heading (starts East), a blinking alive indicator, the current state name, and the number of junctions on record, updated every control loop.
+- **Start/stop** — touch either bumper to start a fresh run from the start box; the robot stops when the front bumper hits the start box on the way home.
 
 ## Hardware target
 

@@ -1,76 +1,89 @@
 /*******************************************************************
  * Autonomous Maze-Solving Robot (MC9S12C32)
  *
- * My firmware for a robot that line-follows a maze track, explores
- * unknown branches, backtracks out of dead ends, and retraces the
- * shortest learned path home once it reaches the destination.
+ * My firmware for the COE538 Robot Guidance Challenge: the eebot
+ * line-follows a maze track, explores unknown branches, backtracks out
+ * of dead ends, and retraces the learned path home once the operator
+ * marks the forward destination.
+ *
+ * The maze (project handout, figure 1): start facing East, an S-turn,
+ * then a chain of L/T junctions. Every junction has exactly two ways on;
+ * the wrong one ends at an obstacle block (front bumper). The forward
+ * destination is the end of a line with no block - the operator taps
+ * the rear bumper there. The start area is a box, so on the way home the
+ * front bumper hits its back wall.
  *
  * Design notes:
  *
  *  - DISPATCHER is a plain switch: exactly one state handler runs
- *    per call.
+ *    per call. FWD, BACKTRACK and RETRACE all share one line-following
+ *    handler (DRIVE_ST); the state number doubles as the driving mode.
  *
- *  - In FWD_ST, the front bumper (PORTAD0 bit 0x04) signals a dead
- *    end and the rear bumper (bit 0x08) signals that the operator
- *    has reached the forward destination - these are checked
- *    separately so each has its own, distinct behavior.
+ *  - Guider (guider handout): A = bow, B = port, C = mid, D = starboard
+ *    absolute sensors; E-F = differential line sensor. B, C and D sit on
+ *    one row across the robot with A ahead of them. Readings rise as a
+ *    sensor gets darker, so with a dark line a reading at or above
+ *    (BASE - VARIANCE) means that sensor sees the line. All of those
+ *    tests go through SEES_LINE(), which compares as 16-bit integers so
+ *    a very low or very high reading can never wrap around.
+ *
+ *  - Bumpers (PORTAD0, active low): front = 0x04, rear = 0x08.
+ *    Touching either one starts the robot. Front bumper while exploring
+ *    = dead end; while retracing = home. Rear bumper while exploring =
+ *    operator says "destination reached".
+ *
+ *  - LCD (20x2): row 1 = battery voltage, heading letter (N/E/S/W) and
+ *    a blinking alive indicator; row 2 = state name and the number of
+ *    junctions on record.
  *
  *  - UPDT_DISPL looks up the current state's display name from
  *    `tab`, an array of string pointers indexed by state number.
  *
- *  - openADC() and initAD() are both called from _Startup and both
+ *  - openADC() and initAD() are both called from main() and both
  *    write ATDCTL2/3/4 - initAD() runs second, so its settings are
- *    what actually take effect; openADC()'s are immediately
- *    overwritten. Left as-is (harmless, just redundant).
+ *    what actually take effect. Left as-is (harmless, just redundant).
  *
  *  - DISPLAY_SENSORS/BIN2ASC/TOP_LINE/BOT_LINE build a debug readout
- *    of the raw sensor values but I never call them from MAIN. I'm
- *    keeping them here as real, working functions (not deleted)
- *    since my project spec explicitly recommends a sensor readout
- *    on the LCD - I can call DISPLAY_SENSORS() from main()'s loop
- *    if I want that instead of/alongside UPDT_DISPL().
+ *    of the raw sensor values; I can call DISPLAY_SENSORS() from
+ *    main()'s loop instead of/alongside UPDT_DISPL() when tuning.
  *
  *  - del_50us() is a simple busy-wait delay, not a cycle-accurate
  *    timing loop.
  *
- * Navigation manager:
+ * Navigation manager (depth-first search over the junctions):
  *
- *  FWD_ST handles reactive line-following and steers onto whichever
- *  branch a junction sensor detects. On top of that, my navigation
- *  manager handles the maze-solving logic my project spec requires:
- *  counting intersections, remembering which branch I took at each
- *  one, backtracking and trying the other branch when a branch
- *  dead-ends, and retracing the learned path home once the rear
- *  bumper signals the forward destination.
+ *  Directions are clockwise quarter turns: STRAIGHT 0, RIGHT 1,
+ *  BACK 2, LEFT 3 - the same convention as HEADING (N0 E1 S2 W3), so
+ *  turning is just (heading + turn) & 3.
  *
- *   - Every time FWD_ST is about to commit to a branch turn
- *     (PARTIAL_LEFT_TRN / PARTIAL_RIGHT_TRN), NAV_ENTER_BRANCH() records
- *     which side I took in MAZE_CHOICE[], indexed by intersection
- *     number (MAZE_COUNT).
- *   - On a dead end (front bumper), NAV_ON_DEADEND() marks the most
- *     recent intersection's choice as failed, flips it to "go straight
- *     through instead", backs up, and turns the SAME side it originally
- *     turned. Since it just did a 180 first, turning the same side
- *     again nets out to the heading the robot had *before* that branch -
- *     i.e. it ends up continuing past the intersection in the original
- *     direction, which is what "try going straight instead" means. If
- *     going straight *also* dead-ends, both of this L/T junction's two
- *     possible choices have failed, which my project spec says
- *     shouldn't happen - I treat that as a hard stop rather than an
- *     infinite loop.
- *   - On the rear bumper (forward destination reached),
- *     NAV_ON_DESTINATION() does a 180 and switches CRNT_STATE to
- *     RETRACE, which drives back along the line and, at each
- *     intersection (in reverse order), takes the MIRROR of what I
- *     recorded there (straight stays straight; left becomes right and
- *     vice versa - the standard rule for reversing a turn-by-turn
- *     route). This is a different maneuver from the dead-end case
- *     above: there, the goal is to resume the original forward
- *     direction past one intersection; here, the goal is to actually
- *     retrace the whole path backward to the start.
- *   - HEADING (N/E/S/W, starting East per the spec) is updated
- *     alongside all of this purely for telemetry/debugging - none of
- *     my driving logic above actually depends on it.
+ *   - Junction detection is edge-triggered (the handout's "galloping
+ *     state" warning): an event fires once when an outrigger (B or D)
+ *     sees a line while the centre sensor C is also on the line, and
+ *     re-arms only after both outriggers are clear again. On an event the robot
+ *     creeps forward over the crossing, samples again, and builds the
+ *     set of exits it can take (left / straight / right).
+ *   - One exit = a corner: just follow it, nothing is recorded.
+ *     Two or more = a junction.
+ *   - FWD (exploring): at a new junction I push a record {exits seen,
+ *     exits tried, exit taken} and take the first exit in the order
+ *     left, straight, right. MAZE_SOLUTION[] keeps the compass heading
+ *     I left each junction by - the handout's "Maze Solution" list.
+ *   - Front bumper while exploring = dead end: U-turn and switch to
+ *     BACKTRACK. The first junction I reach is always the top record
+ *     (I came out of its branch). If it still has an untried exit I
+ *     take it and go back to FWD; if not, I pop it and keep
+ *     backtracking toward its entry, which leads to the junction
+ *     below it. This handles dead ends nested at any depth.
+ *   - Rear bumper while exploring = destination: U-turn and switch to
+ *     RETRACE. The record now holds only the junctions on the solved
+ *     path (dead-end branches were popped or replaced), so at each
+ *     junction, newest first, I take the exit back toward its entry.
+ *   - Coming back into a junction along exit `c`, the turn needed to
+ *     leave by exit `t` is (t - c + 2) & 3 (NAV_TURN_FROM_RETURN).
+ *     For retracing (t = BACK) that is just the mirror of `c`.
+ *   - U-turns pivot blind for a short time to get the bow off the
+ *     line, then keep pivoting until the bow finds the line again,
+ *     instead of relying on one fixed 180-degree delay.
  *******************************************************************/
 #include <hidef.h>      /* common defines and macros */
 #include "derivative.h" /* derivative-specific definitions */
@@ -88,15 +101,22 @@
 
 #define DEL_50US_INNER_COUNT 300
 
-/* Turn timers, in TOF ticks */
-#define T_LEFT 8
-#define T_RIGHT 8
+/* Bumper bits on PORTAD0 (active low) */
+#define BUMP_FRONT 0x04
+#define BUMP_REAR 0x08
+#define BUMP_BOTH (BUMP_FRONT | BUMP_REAR)
 
-/* Pivot duration for a ~180-degree U-turn (dead-end recovery / heading
-   home from the forward destination). I scaled this from my ~90-degree
-   branch commit delay (del_50us(6000) in FWD_ST) - I'll need to retune
-   it on hardware. */
-#define T_UTURN 12000
+/* Drive forward this long after a junction event so the wheels are over
+   the crossing before deciding/pivoting (my old branch-commit delay). */
+#define T_JUNCTION_CREEP 6000
+
+/* Pivot blind for this long at the start of every turn/U-turn so the bow
+   sensor leaves the current line before it starts looking for the next
+   one. Retune on hardware. */
+#define T_PIVOT_BLIND 6000
+
+/* Back up this long before a U-turn. */
+#define T_BACKUP 6000
 
 /* Robot states */
 #define START 0
@@ -107,6 +127,7 @@
 #define LEFT_ALIGN 5
 #define RIGHT_ALIGN 6
 #define RETRACE 7
+#define BACKTRACK 8
 
 /* Compass heading - telemetry only, starts facing East per the spec.
    Turning right advances it, turning left goes back, mod 4. */
@@ -115,12 +136,17 @@
 #define HEAD_SOUTH 2
 #define HEAD_WEST 3
 
-/* A branch choice, as recorded per intersection */
-#define NAV_STRAIGHT 0
-#define NAV_LEFT 1
-#define NAV_RIGHT 2
+/* Relative turns / junction exits, in clockwise quarter turns */
+#define TURN_STRAIGHT 0
+#define TURN_RIGHT 1
+#define TURN_BACK 2
+#define TURN_LEFT 3
+#define NAV_STOP 0xFF /* NAV_ON_JUNCTION: stop the robot */
 
-#define MAX_INTERSECTIONS 10
+#define EXIT_BIT(t) ((unsigned char)(1u << (t)))
+#define SIDE_EXITS (EXIT_BIT(TURN_LEFT) | EXIT_BIT(TURN_RIGHT))
+
+#define MAX_INTERSECTIONS 16
 
 #define LINE_LEN 20
 
@@ -152,73 +178,85 @@ unsigned char SENSOR_MID = 0x67;
 unsigned char SENSOR_STBD = 0x89;
 unsigned char SENSOR_NUM;
 
+/* Counts timer overflows; not used for navigation yet, but available
+   for replacing the busy-wait delays with real timing. */
 volatile unsigned char TOF_COUNTER = 0;
 unsigned char CRNT_STATE = ALL_STOP;
-unsigned char T_TURN;
 unsigned char TEN_THOUS;
 unsigned char THOUSANDS;
 unsigned char HUNDREDS;
 unsigned char TENS;
 unsigned char UNITS;
 
-/* My navigation manager: the maze-learning layer I added on top of
-   FWD_ST's reactive line-following. See my file header for the design. */
+/* Navigation manager - see the file header for the design. */
 unsigned char HEADING = HEAD_EAST;
+unsigned char DRIVE_MODE = FWD; /* FWD, BACKTRACK or RETRACE */
 
-unsigned char MAZE_CHOICE[MAX_INTERSECTIONS];  /* my recorded NAV_STRAIGHT/LEFT/RIGHT per intersection */
-unsigned char MAZE_RETRIED[MAX_INTERSECTIONS]; /* has the alternate choice been tried here? */
-unsigned char MAZE_COUNT = 0;                  /* intersections currently on record */
+unsigned char MAZE_EXITS[MAX_INTERSECTIONS];  /* EXIT_BITs seen on arrival */
+unsigned char MAZE_TRIED[MAX_INTERSECTIONS];  /* EXIT_BITs already taken */
+unsigned char MAZE_CHOICE[MAX_INTERSECTIONS]; /* exit currently taken (TURN_*) */
+unsigned char MAZE_SOLUTION[MAX_INTERSECTIONS]; /* compass heading taken (HEAD_*) */
+unsigned char MAZE_COUNT = 0;                 /* junctions on record */
 
-/* Set while backing out of a dead end to retry the other choice at
-   MAZE_COUNT (left un-incremented, pointing at the intersection being
-   redone). Lets NAV_ON_DEADEND() tell "the retry itself dead-ended"
-   apart from "a brand-new intersection dead-ended", even if the retry
-   fails before any branch sensor fires again (e.g. straight-ahead
-   immediately hits a wall). */
-unsigned char NAV_PENDING_RETRY = 0;
-unsigned char NAV_PENDING_INDEX = 0;
-
-/* How many recorded intersections are left to replay (in reverse,
-   mirrored) while CRNT_STATE == RETRACE. */
+/* How many recorded junctions are left to replay while retracing. */
 unsigned char RETRACE_REMAINING = 0;
+
+/* Junction events fire only when this is set; it is set again once
+   both side sensors are clear (edge-triggered detection). */
+unsigned char SIDE_ARMED = 0;
+
+/* ALL_STOP waits for the front bumper to be released before a press
+   can restart the robot (so stopping against a wall doesn't restart). */
+unsigned char STOP_ARMED = 0;
+
+const char HEADING_CHAR[4] = {'N', 'E', 'S', 'W'};
 
 const char HEX_TABLE[16] = {
     '0', '1', '2', '3', '4', '5', '6', '7',
     '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
 
-/* messages */
+/* messages - state names are padded to the same width so a shorter
+   name fully overwrites a longer one on the LCD */
 const char msg1[] = "Battery volt ";
 const char msg2[] = "State";
-const char tab_start[] = "start  ";
-const char tab_fwd[] = "fwd    ";
-const char tab_all_stp[] = "all_stp";
-const char tab_left_turn[] = "LeftTurn  ";
+const char tab_start[] = "Start      ";
+const char tab_fwd[] = "Fwd        ";
+const char tab_all_stp[] = "AllStop    ";
+const char tab_left_turn[] = "LeftTurn   ";
 const char tab_right_turn[] = "RightTurn  ";
-const char tab_left_align[] = "LeftAlign ";
-const char tab_right_align[] = "RightAlign";
-const char tab_retrace[] = "Retrace";
+const char tab_left_align[] = "LeftAlign  ";
+const char tab_right_align[] = "RightAlign ";
+const char tab_retrace[] = "Retrace    ";
+const char tab_backtrack[] = "Backtrack  ";
 
-const char *const tab[8] = {
+const char *const tab[9] = {
     tab_start, tab_fwd, tab_all_stp, tab_left_turn,
-    tab_right_turn, tab_left_align, tab_right_align, tab_retrace};
+    tab_right_turn, tab_left_align, tab_right_align, tab_retrace,
+    tab_backtrack};
 
 /* prototypes */
 void DISPATCHER(unsigned char state);
 void START_ST(void);
-void FWD_ST(void);
+void DRIVE_ST(void);
 void LEFT(void);
-void LEFT_ALIGN_DONE(void);
 void RIGHT(void);
-void RIGHT_ALIGN_DONE(void);
+void ALIGN_DONE(void);
 void ALL_STOP_ST(void);
-void RETRACE_ST(void);
 
-unsigned char NAV_APPLY_TURN(unsigned char heading, unsigned char side);
-unsigned char NAV_OPPOSITE_SIDE(unsigned char side);
-void NAV_RECORD_CHOICE(unsigned char side);
-unsigned char NAV_ENTER_BRANCH(unsigned char side);
-void NAV_ON_DEADEND(void);
+unsigned char SEES_LINE(unsigned char reading, unsigned char variance, unsigned char base);
+unsigned char VISIBLE_EXITS(void);
+
+void NAV_RESET(void);
+unsigned char NAV_COUNT_EXITS(unsigned char exits);
+unsigned char NAV_NEXT_EXIT(unsigned char exits, unsigned char tried);
+unsigned char NAV_TURN_FROM_RETURN(unsigned char came_from, unsigned char target);
+unsigned char NAV_ON_JUNCTION(unsigned char exits);
+void NAV_ON_FRONT_BUMP(void);
 void NAV_ON_DESTINATION(void);
+void EXECUTE_TURN(unsigned char turn);
+void START_UTURN(void);
+void RESUME_DRIVE(void);
+void STOP_ROBOT(void);
 
 void INIT_RIGHT(void);
 void INIT_LEFT(void);
@@ -232,6 +270,7 @@ void STRCPY(const char *src, char *dst);
 void CLR_LCD_BUF(void);
 void G_LEDS_ON(void);
 void G_LEDS_OFF(void);
+void SAMPLE_SENSORS(void);
 void READ_SENSORS(void);
 void SELECT_SENSOR(unsigned char sensor_num);
 void DISPLAY_SENSORS(void);
@@ -265,7 +304,7 @@ void main(void)
     initLCD();
     CLR_LCD_BUF();
 
-    DDRA |= 0x03; /* STAR_DIR, PORT_DIR */
+    DDRA |= 0x03; /* PA0 = port motor dir, PA1 = starboard motor dir */
     DDRT |= 0x30; /* STAR_SPEED, PORT_SPEED */
 
     initAD(); /* final ADC config (overrides openADC's) */
@@ -281,9 +320,7 @@ void main(void)
 
     for (;;)
     {
-        G_LEDS_ON();
-        READ_SENSORS();
-        G_LEDS_OFF();
+        SAMPLE_SENSORS();
         UPDT_DISPL();
         DISPATCHER(CRNT_STATE);
     }
@@ -300,7 +337,9 @@ void DISPATCHER(unsigned char state)
         START_ST();
         break;
     case FWD:
-        FWD_ST();
+    case BACKTRACK:
+    case RETRACE:
+        DRIVE_ST();
         break;
     case ALL_STOP:
         ALL_STOP_ST();
@@ -312,358 +351,369 @@ void DISPATCHER(unsigned char state)
         RIGHT();
         break;
     case LEFT_ALIGN:
-        LEFT_ALIGN_DONE();
-        break;
     case RIGHT_ALIGN:
-        RIGHT_ALIGN_DONE();
-        break;
-    case RETRACE:
-        RETRACE_ST();
+        ALIGN_DONE();
         break;
     default:
         break;
     }
 }
 
-/*******************************************************************/
+/*******************************************************************
+ * START: wait for both bumpers to be released, then start a fresh
+ * run with an empty maze record.
+ *******************************************************************/
 void START_ST(void)
 {
-    if (PORTAD0 & 0x04)
+    if ((PORTAD0 & BUMP_BOTH) == BUMP_BOTH)
     {
-        INIT_FWD();
-        CRNT_STATE = FWD;
+        NAV_RESET();
+        DRIVE_MODE = FWD;
+        RESUME_DRIVE();
     }
 }
 
 /*******************************************************************
- * FORWARD state: line-following, intersection/turn decisions,
- * dead-end (bow bumper) and destination (rear bumper) detection.
+ * Sensor helpers
  *******************************************************************/
-void FWD_ST(void)
-{
-    signed char diff;
 
-    if ((PORTAD0 & 0x04) == 0)
+/* 1 if `reading` is within `variance` of (or above) `base`. Compared as
+   16-bit so no reading can wrap around. */
+unsigned char SEES_LINE(unsigned char reading, unsigned char variance, unsigned char base)
+{
+    return (unsigned char)((unsigned int)reading + variance >= base);
+}
+
+#define BOW_ON_LINE() SEES_LINE(SENSOR_BOW, BOW_VARIANCE, BASE_BOW)
+#define MID_ON_LINE() SEES_LINE(SENSOR_MID, MID_VARIANCE, BASE_MID)
+#define PORT_ON_LINE() SEES_LINE(SENSOR_PORT, PORT_VARIANCE, BASE_PORT)
+#define STBD_ON_LINE() SEES_LINE(SENSOR_STBD, STARBOARD_VARIANCE, BASE_STBD)
+#define LINE_HIGH() SEES_LINE(SENSOR_LINE, LINE_VARIANCE, BASE_LINE)
+
+/* Exits visible from the current sensor readings, relative to the
+   robot's heading. */
+unsigned char VISIBLE_EXITS(void)
+{
+    unsigned char exits = 0;
+
+    if (PORT_ON_LINE())
+        exits |= EXIT_BIT(TURN_LEFT);
+    if (BOW_ON_LINE())
+        exits |= EXIT_BIT(TURN_STRAIGHT);
+    if (STBD_ON_LINE())
+        exits |= EXIT_BIT(TURN_RIGHT);
+    return exits;
+}
+
+/*******************************************************************
+ * DRIVE state (FWD / BACKTRACK / RETRACE): line-following, junction
+ * events, and bumper handling. CRNT_STATE is the driving mode.
+ *******************************************************************/
+void DRIVE_ST(void)
+{
+    unsigned char exits;
+    unsigned char turn;
+
+    if ((PORTAD0 & BUMP_FRONT) == 0)
     {
-        /* bow bumper hit: dead end - hand off to the navigation manager
-           to back out, mark this branch wrong, and try the alternate. */
-        NAV_ON_DEADEND();
+        NAV_ON_FRONT_BUMP();
         return;
     }
 
-    if ((PORTAD0 & 0x08) == 0)
+    if (DRIVE_MODE == FWD && (PORTAD0 & BUMP_REAR) == 0)
     {
-        /* rear bumper: operator signals forward destination reached -
-           turn around and retrace the learned path back to the start. */
         NAV_ON_DESTINATION();
         return;
     }
 
-    diff = (signed char)(SENSOR_BOW + BOW_VARIANCE - BASE_BOW);
-    if (diff >= 0)
-        goto NOT_ALIGNED;
-
-    diff = (signed char)(SENSOR_MID + MID_VARIANCE - BASE_MID);
-    if (diff >= 0)
-        goto NOT_ALIGNED;
-
-    diff = (signed char)(SENSOR_LINE + LINE_VARIANCE - BASE_LINE);
-    if (diff >= 0)
-        goto CHECK_RIGHT_ALIGN;
-
-    diff = (signed char)(SENSOR_LINE - LINE_VARIANCE - BASE_LINE);
-    if (diff < 0)
-        goto CHECK_LEFT_ALIGN;
-
-NOT_ALIGNED:
-    diff = (signed char)(SENSOR_PORT + PORT_VARIANCE - BASE_PORT);
-    if (diff >= 0)
-        goto PARTIAL_LEFT_TRN;
-
-    diff = (signed char)(SENSOR_BOW + BOW_VARIANCE - BASE_BOW);
-    if (diff >= 0)
+    if (!BOW_ON_LINE() && !MID_ON_LINE())
+    {
+        /* Drifted off the line: nudge back toward it using the line
+           sensor. (High reading -> nudge right, otherwise left.) */
+        if (LINE_HIGH())
+        {
+            INIT_RIGHT();
+            CRNT_STATE = RIGHT_ALIGN;
+        }
+        else
+        {
+            INIT_LEFT();
+            CRNT_STATE = LEFT_ALIGN;
+        }
         return;
+    }
 
-    diff = (signed char)(SENSOR_STBD + STARBOARD_VARIANCE - BASE_STBD);
-    if (diff >= 0)
-        goto PARTIAL_RIGHT_TRN;
-    return;
+    if (!PORT_ON_LINE() && !STBD_ON_LINE())
+    {
+        SIDE_ARMED = 1; /* outriggers clear: ready for the next junction */
+        return;
+    }
 
-PARTIAL_LEFT_TRN:
-    if (!NAV_ENTER_BRANCH(NAV_LEFT))
-        return; /* recorded choice: go straight */
-    del_50us(6000);
-    INIT_LEFT();
-    CRNT_STATE = LEFT_TRN;
-    del_50us(6000);
-    return;
+    if (!SIDE_ARMED)
+        return; /* still crossing a junction I've already handled */
+    if (!MID_ON_LINE())
+        return; /* outrigger only (e.g. cutting a curve): not a junction */
+    SIDE_ARMED = 0;
 
-CHECK_LEFT_ALIGN:
-    INIT_LEFT();
-    CRNT_STATE = LEFT_ALIGN;
-    return;
+    /* Junction or corner. Creep over it, sample again, and combine:
+       side exits seen in either sample, straight from the second one
+       (the bow is past the crossing by then). */
+    exits = (unsigned char)(VISIBLE_EXITS() & SIDE_EXITS);
+    del_50us(T_JUNCTION_CREEP);
+    SAMPLE_SENSORS();
+    exits |= VISIBLE_EXITS();
 
-PARTIAL_RIGHT_TRN:
-    if (!NAV_ENTER_BRANCH(NAV_RIGHT))
-        return; /* recorded choice: go straight */
-    del_50us(6000);
-    INIT_RIGHT();
-    CRNT_STATE = RIGHT_TRN;
-    del_50us(6000);
-    return;
-
-CHECK_RIGHT_ALIGN:
-    INIT_RIGHT();
-    CRNT_STATE = RIGHT_ALIGN;
-    return;
+    turn = NAV_ON_JUNCTION(exits);
+    if (turn == NAV_STOP)
+    {
+        STOP_ROBOT();
+        return;
+    }
+    EXECUTE_TURN(turn);
 }
 
-/*******************************************************************/
+/*******************************************************************
+ * Pivot states: keep turning until the bow sensor finds a line.
+ *******************************************************************/
 void LEFT(void)
 {
-    signed char diff = (signed char)(SENSOR_BOW + BOW_VARIANCE - BASE_BOW);
-    if (diff >= 0)
-    {
-        LEFT_ALIGN_DONE();
-    }
-}
-
-void LEFT_ALIGN_DONE(void)
-{
-    CRNT_STATE = FWD;
-    INIT_FWD();
+    if (BOW_ON_LINE())
+        RESUME_DRIVE();
 }
 
 void RIGHT(void)
 {
-    signed char diff = (signed char)(SENSOR_BOW + BOW_VARIANCE - BASE_BOW);
-    if (diff >= 0)
-    {
-        RIGHT_ALIGN_DONE();
-    }
+    if (BOW_ON_LINE())
+        RESUME_DRIVE();
 }
 
-void RIGHT_ALIGN_DONE(void)
+/* Alignment nudges last one control-loop pass. */
+void ALIGN_DONE(void)
 {
-    CRNT_STATE = FWD;
-    INIT_FWD();
+    RESUME_DRIVE();
 }
 
-/*******************************************************************/
+/*******************************************************************
+ * ALL_STOP: with both bumpers released, touching either one goes to
+ * START (so stopping against a wall doesn't restart the robot).
+ *******************************************************************/
 void ALL_STOP_ST(void)
 {
-    if ((PORTAD0 & 0x04) == 0)
+    if ((PORTAD0 & BUMP_BOTH) == BUMP_BOTH)
+    {
+        STOP_ARMED = 1;
+    }
+    else if (STOP_ARMED)
     {
         CRNT_STATE = START;
     }
 }
 
 /*******************************************************************
- * Navigation manager: intersection memory, dead-end backtracking, and
- * retracing the learned path home. See my file header for the design.
+ * Navigation manager: junction memory, depth-first backtracking, and
+ * retracing the learned path home. See the file header for the design.
  *******************************************************************/
 
-/* heading after turning `side` from `heading` (NAV_LEFT/NAV_RIGHT/
-   NAV_STRAIGHT); clockwise = right, per the spec's convention. */
-unsigned char NAV_APPLY_TURN(unsigned char heading, unsigned char side)
+void NAV_RESET(void)
 {
-    if (side == NAV_RIGHT)
-        return (unsigned char)((heading + 1) & 0x03);
-    if (side == NAV_LEFT)
-        return (unsigned char)((heading + 3) & 0x03);
-    return heading;
+    MAZE_COUNT = 0;
+    RETRACE_REMAINING = 0;
+    HEADING = HEAD_EAST;
+    SIDE_ARMED = 0;
 }
 
-unsigned char NAV_OPPOSITE_SIDE(unsigned char side)
+unsigned char NAV_COUNT_EXITS(unsigned char exits)
 {
-    if (side == NAV_LEFT)
-        return NAV_RIGHT;
-    if (side == NAV_RIGHT)
-        return NAV_LEFT;
-    return NAV_STRAIGHT;
+    unsigned char n = 0;
+
+    if (exits & EXIT_BIT(TURN_LEFT))
+        n++;
+    if (exits & EXIT_BIT(TURN_STRAIGHT))
+        n++;
+    if (exits & EXIT_BIT(TURN_RIGHT))
+        n++;
+    return n;
 }
 
-/* Records a fresh branch choice at the current intersection (MAZE_COUNT)
-   and advances HEADING/MAZE_COUNT. */
-void NAV_RECORD_CHOICE(unsigned char side)
+/* First exit in `exits` not yet in `tried`, in the order left, straight,
+   right. TURN_BACK if every exit has been tried. */
+unsigned char NAV_NEXT_EXIT(unsigned char exits, unsigned char tried)
 {
-    if (MAZE_COUNT < MAX_INTERSECTIONS)
-    {
-        MAZE_CHOICE[MAZE_COUNT] = side;
-        MAZE_RETRIED[MAZE_COUNT] = 0;
-        MAZE_COUNT++;
-    }
-    HEADING = NAV_APPLY_TURN(HEADING, side);
+    unsigned char left = (unsigned char)(exits & (unsigned char)~tried);
+
+    if (left & EXIT_BIT(TURN_LEFT))
+        return TURN_LEFT;
+    if (left & EXIT_BIT(TURN_STRAIGHT))
+        return TURN_STRAIGHT;
+    if (left & EXIT_BIT(TURN_RIGHT))
+        return TURN_RIGHT;
+    return TURN_BACK;
 }
 
-/* Called from FWD_ST whenever a branch is detected, before the turn is
-   committed. Returns 1 if the caller should take the branch (turn), or
-   0 if it should be ignored (keep driving straight) because a prior
-   dead-end retry already recorded "go straight" here. */
-unsigned char NAV_ENTER_BRANCH(unsigned char side)
+/* Arriving back into a junction along exit `came_from` (facing out of
+   it), the relative turn that leaves by exit `target`. Both are
+   relative to the original arrival heading; TURN_BACK = its entry. */
+unsigned char NAV_TURN_FROM_RETURN(unsigned char came_from, unsigned char target)
 {
-    if (NAV_PENDING_RETRY && MAZE_COUNT == NAV_PENDING_INDEX)
-    {
-        NAV_PENDING_RETRY = 0;
-        MAZE_COUNT++; /* successfully passed this intersection */
-        return 0;
-    }
-    NAV_RECORD_CHOICE(side);
-    return 1;
+    return (unsigned char)((target + TURN_BACK + 4 - came_from) & 0x03);
 }
 
-/* Called from FWD_ST on a front-bumper (dead-end) hit. */
-void NAV_ON_DEADEND(void)
+/* Called once per junction/corner event with the exits visible.
+   Returns the relative turn to make, or NAV_STOP. */
+unsigned char NAV_ON_JUNCTION(unsigned char exits)
 {
     unsigned char idx;
-    unsigned char failed_side;
+    unsigned char came_from;
+    unsigned char next;
+    unsigned char turn;
 
-    UPDT_DISPL();
-
-    if (NAV_PENDING_RETRY)
+    if (NAV_COUNT_EXITS(exits) < 2)
     {
-        /* The alternate ("straight through") choice at this
-           intersection also dead-ends - both of this L/T junction's
-           choices have failed, which shouldn't happen per the project
-           spec. Stop rather than loop forever. */
-        NAV_PENDING_RETRY = 0;
-        CRNT_STATE = ALL_STOP;
-        INIT_STOP();
-        return;
+        /* A corner (one way on): follow it, don't record it. */
+        if (exits & EXIT_BIT(TURN_LEFT))
+            return TURN_LEFT;
+        if (exits & EXIT_BIT(TURN_RIGHT))
+            return TURN_RIGHT;
+        return TURN_STRAIGHT;
     }
 
-    if (MAZE_COUNT == 0)
+    if (DRIVE_MODE == FWD)
     {
-        /* No intersection to blame yet - simple bump recovery, keep
-           exploring in the same direction. */
-        INIT_REV();
-        del_50us(6000);
-        INIT_RIGHT();
-        del_50us(6000);
-        INIT_FWD();
-        CRNT_STATE = FWD;
-        return;
+        /* New junction: record it and take the first exit. */
+        if (MAZE_COUNT >= MAX_INTERSECTIONS)
+            return NAV_STOP; /* out of memory - stop rather than guess */
+
+        next = NAV_NEXT_EXIT(exits, 0);
+        MAZE_EXITS[MAZE_COUNT] = exits;
+        MAZE_TRIED[MAZE_COUNT] = EXIT_BIT(next);
+        MAZE_CHOICE[MAZE_COUNT] = next;
+        MAZE_SOLUTION[MAZE_COUNT] = (unsigned char)((HEADING + next) & 0x03);
+        MAZE_COUNT++;
+        return next;
     }
 
-    idx = (unsigned char)(MAZE_COUNT - 1);
-    failed_side = MAZE_CHOICE[idx];
-
-    MAZE_RETRIED[idx] = 1;
-    MAZE_CHOICE[idx] = NAV_STRAIGHT; /* try going straight through next */
-    MAZE_COUNT = idx;                /* un-count it - we're redoing it */
-
-    NAV_PENDING_RETRY = 1;
-    NAV_PENDING_INDEX = idx;
-
-    /* Undo the failed turn: heading is currently "after the branch";
-       turning the same side again after a 180 nets out to "before the
-       branch", i.e. the original forward direction past this
-       intersection. */
-    HEADING = NAV_APPLY_TURN(HEADING, NAV_OPPOSITE_SIDE(failed_side));
-
-    INIT_REV();
-    del_50us(6000); /* back out of the dead-end branch */
-    if (failed_side == NAV_RIGHT)
+    if (DRIVE_MODE == BACKTRACK)
     {
-        INIT_RIGHT();
+        if (MAZE_COUNT == 0)
+            return TURN_STRAIGHT; /* no record left; shouldn't see one */
+
+        /* Back at the top junction, coming out of the dead branch. */
+        idx = (unsigned char)(MAZE_COUNT - 1);
+        came_from = MAZE_CHOICE[idx];
+        next = NAV_NEXT_EXIT(MAZE_EXITS[idx], MAZE_TRIED[idx]);
+
+        if (next != TURN_BACK)
+        {
+            turn = NAV_TURN_FROM_RETURN(came_from, next);
+            MAZE_TRIED[idx] |= EXIT_BIT(next);
+            MAZE_CHOICE[idx] = next;
+            MAZE_SOLUTION[idx] = (unsigned char)((HEADING + turn) & 0x03);
+            DRIVE_MODE = FWD; /* exploring again */
+            return turn;
+        }
+
+        /* Every exit here dead-ends: forget this junction and keep
+           backing out toward the one before it. */
+        MAZE_COUNT = idx;
+        return NAV_TURN_FROM_RETURN(came_from, TURN_BACK);
     }
-    else
-    {
-        INIT_LEFT();
-    }
-    del_50us(T_UTURN); /* pivot back onto the main corridor */
-    INIT_FWD();
-    CRNT_STATE = FWD;
+
+    /* RETRACE: replay junctions newest-first, leaving each by its entry. */
+    if (RETRACE_REMAINING == 0)
+        return TURN_STRAIGHT; /* no record left; shouldn't see one */
+    RETRACE_REMAINING--;
+    return NAV_TURN_FROM_RETURN(MAZE_CHOICE[RETRACE_REMAINING], TURN_BACK);
 }
 
-/* Called from FWD_ST on a rear-bumper hit (forward destination). */
+/* Front bumper while driving. */
+void NAV_ON_FRONT_BUMP(void)
+{
+    if (DRIVE_MODE == FWD && MAZE_COUNT > 0)
+    {
+        /* Dead end: go back to the last junction and try another exit. */
+        DRIVE_MODE = BACKTRACK;
+        START_UTURN();
+        return;
+    }
+
+    /* RETRACE: back home. BACKTRACK: back at the start with every
+       branch tried. FWD with no junctions yet: nothing to go back to. */
+    STOP_ROBOT();
+}
+
+/* Rear bumper while exploring: destination reached, retrace home. */
 void NAV_ON_DESTINATION(void)
 {
-    INIT_STOP();
-    UPDT_DISPL();
-
-    HEADING = (unsigned char)((HEADING + 2) & 0x03); /* about-face */
-
-    INIT_REV();
-    del_50us(6000);
-    INIT_RIGHT(); /* either side works for a plain 180 */
-    del_50us(T_UTURN);
-    INIT_FWD();
-
     RETRACE_REMAINING = MAZE_COUNT;
-    CRNT_STATE = RETRACE;
+    DRIVE_MODE = RETRACE;
+    START_UTURN();
 }
 
-/*******************************************************************
- * RETRACE state: drive back along the line toward the start, replaying
- * the recorded intersections in reverse with mirrored turns (straight
- * stays straight; left <-> right). Reaching the start is detected the
- * same way a dead end is (front bumper) - by then RETRACE_REMAINING is
- * 0, so it's treated as "arrived home" rather than a failed branch.
- *******************************************************************/
-void RETRACE_ST(void)
+/* Start a relative turn decided at a junction/corner. */
+void EXECUTE_TURN(unsigned char turn)
 {
-    signed char diff;
-    unsigned char idx;
-    unsigned char mirrored;
+    HEADING = (unsigned char)((HEADING + turn) & 0x03);
 
-    if ((PORTAD0 & 0x04) == 0)
+    if (turn == TURN_LEFT)
     {
-        /* Back at the start - done. */
-        INIT_STOP();
-        CRNT_STATE = ALL_STOP;
-        return;
+        INIT_LEFT();
+        CRNT_STATE = LEFT_TRN;
+        del_50us(T_PIVOT_BLIND);
     }
-
-    diff = (signed char)(SENSOR_BOW + BOW_VARIANCE - BASE_BOW);
-    if (diff >= 0)
-        goto CHECK_BRANCH;
-    diff = (signed char)(SENSOR_MID + MID_VARIANCE - BASE_MID);
-    if (diff >= 0)
-        goto CHECK_BRANCH;
-    return; /* still on the line, no branch here */
-
-CHECK_BRANCH:
-    if (RETRACE_REMAINING == 0)
-        return; /* no more recorded turns - keep straight */
-
-    idx = (unsigned char)(RETRACE_REMAINING - 1);
-    RETRACE_REMAINING = idx;
-
-    if (MAZE_CHOICE[idx] == NAV_STRAIGHT)
-        return;
-
-    mirrored = NAV_OPPOSITE_SIDE(MAZE_CHOICE[idx]);
-    HEADING = NAV_APPLY_TURN(HEADING, mirrored);
-
-    del_50us(6000);
-    if (mirrored == NAV_RIGHT)
+    else if (turn == TURN_RIGHT)
     {
         INIT_RIGHT();
+        CRNT_STATE = RIGHT_TRN;
+        del_50us(T_PIVOT_BLIND);
     }
     else
     {
-        INIT_LEFT();
+        RESUME_DRIVE(); /* straight on (DRIVE_MODE may have changed) */
     }
-    del_50us(6000);
+}
+
+/* Back up, pivot off the line, then let RIGHT_TRN pivot until the bow
+   finds the line again (facing back the way I came). */
+void START_UTURN(void)
+{
+    HEADING = (unsigned char)((HEADING + TURN_BACK) & 0x03);
+    SIDE_ARMED = 0;
+
+    INIT_REV();
+    del_50us(T_BACKUP);
+    INIT_RIGHT();
+    CRNT_STATE = RIGHT_TRN;
+    del_50us(T_PIVOT_BLIND);
+}
+
+/* Drive forward in the current driving mode. */
+void RESUME_DRIVE(void)
+{
+    CRNT_STATE = DRIVE_MODE;
     INIT_FWD();
 }
 
+void STOP_ROBOT(void)
+{
+    INIT_STOP();
+    STOP_ARMED = 0;
+    CRNT_STATE = ALL_STOP;
+}
+
 /*******************************************************************
- * Initialization subroutines
+ * Motor subroutines
  *******************************************************************/
+/* PORTA bit 0 = port motor, bit 1 = starboard motor; 0 = forward. */
 void INIT_RIGHT(void)
 {
-    PORTA |= 0x02;
-    PORTA &= (unsigned char)~0x01;
-    T_TURN = TOF_COUNTER + T_RIGHT;
+    PORTA |= 0x02;                 /* starboard reverse */
+    PORTA &= (unsigned char)~0x01; /* port forward -> pivot clockwise */
 }
 
 void INIT_LEFT(void)
 {
-    PORTA |= 0x01;
-    PORTA &= (unsigned char)~0x02;
-    T_TURN = TOF_COUNTER + T_LEFT;
+    PORTA |= 0x01;                 /* port reverse */
+    PORTA &= (unsigned char)~0x02; /* starboard forward -> pivot anticlockwise */
 }
 
 void INIT_FWD(void)
@@ -745,6 +795,14 @@ void G_LEDS_OFF(void)
     PORTA &= (unsigned char)~0x20;
 }
 
+/* One full illuminated sensor sample. */
+void SAMPLE_SENSORS(void)
+{
+    G_LEDS_ON();
+    READ_SENSORS();
+    G_LEDS_OFF();
+}
+
 /*******************************************************************
  * Read all 5 guider sensors (line, bow, port, mid, starboard) in
  * turn, selecting each on the analog mux before converting.
@@ -761,15 +819,14 @@ void READ_SENSORS(void)
         SELECT_SENSOR(i);
         del_50us(400); /* let the sensor stabilize */
 
-        ATDCTL5 = 0x81; /* start A/D conversion on AN1 */
+        ATDCTL5 = 0x81; /* start A/D conversion sequence on AN1 */
         while ((ATDSTAT0 & 0x80) == 0)
         {
             /* wait for conversion to complete */
         }
 
-        /* ATDCTL3 configures 4 conversions per sequence; average all 4
-           (into ATDDR0L..ATDDR3L) instead of just using ATDDR0L, to
-           reduce noise on the sensor reading. */
+        /* initAD() sets 8 conversions per sequence, all on AN1; average
+           the first 4 (ATDDR0L..ATDDR3L) to reduce noise. */
         *sensor_reg[i] = (unsigned char)(((unsigned int)ATDDR0L + ATDDR1L + ATDDR2L + ATDDR3L) / 4);
     }
 }
@@ -902,9 +959,9 @@ void initAD(void)
 {
     ATDCTL2 = 0xC0;
     del_50us(1);
-    ATDCTL3 = 0x00;
+    ATDCTL3 = 0x00; /* 8 conversions per sequence */
     ATDCTL4 = 0x85;
-    ATDDIEN |= 0x0C;
+    ATDDIEN |= 0x0C; /* AN2/AN3 (bumpers) as digital inputs */
 }
 
 /*******************************************************************
@@ -1032,7 +1089,8 @@ void interrupt VectorNumber_Vtimovf TOF_ISR(void)
 }
 
 /*******************************************************************
- * Update Display (Battery Voltage + Current State)
+ * Update Display: battery voltage, heading, alive indicator (row 1);
+ * current state and junctions on record (row 2).
  *******************************************************************/
 void UPDT_DISPL(void)
 {
@@ -1055,6 +1113,13 @@ void UPDT_DISPL(void)
     putcLCD('.');
     putcLCD(HUNDREDS);
 
-    cmd2LCD(0xC7); /* 2nd row, end of msg2 (as in source) */
+    cmd2LCD(0x92); /* 1st row, col 18: heading, then alive indicator */
+    putcLCD((unsigned char)HEADING_CHAR[HEADING & 0x03]);
+    putcLCD((unsigned char)((TOF_COUNTER & 0x08) ? '*' : ' '));
+
+    cmd2LCD(0xC7); /* 2nd row, col 7: state name (cols 7-17) */
     putsLCD(tab[CRNT_STATE]);
+
+    cmd2LCD(0xD3); /* 2nd row, col 19: junctions on record */
+    putcLCD((unsigned char)HEX_TABLE[MAZE_COUNT & 0x0F]);
 }
